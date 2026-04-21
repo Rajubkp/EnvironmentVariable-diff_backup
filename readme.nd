@@ -1,5 +1,3 @@
-, Compare, Commit and trigger mail.
-
 This is a complete DevOps YAML pipeline that does 3 major things:
 
 Runs weekly (scheduled)
