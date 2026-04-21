@@ -1,0 +1,229 @@
+trigger: none
+
+schedules:
+- cron: "0 11 * * 3"   # Every WednesDay 6 AM EST
+  displayName: weekly Function App Settings Backup
+  branches:
+    include:
+      - prod
+  always: true
+
+variables:
+  folder: "appsettings-backup"
+  emailTo: "receiver mails"
+  emailFrom: "Sendermail"
+  SENDGRID_API_KEY: "Need to key"
+
+  functionApps: |
+    function app name:resource gorup
+    function app name:resource gorup
+    
+    
+  # add all 21 apps
+
+steps:
+
+- checkout: self
+  persistCredentials: true
+
+# Install jq
+- script: |
+    sudo apt-get update
+    sudo apt-get install -y jq
+  displayName: Install jq
+
+# Main Logic
+- task: AzureCLI@2
+  displayName: Fetch, Compare, Commit
+  inputs:
+    azureSubscription: 'GAPI_ServiceConnection-DevOps'
+    scriptType: bash
+    scriptLocation: inlineScript
+    inlineScript: |
+      CURRENT_TIME=$(TZ="America/New_York" date "+%Y-%m-%d && %H:%M:%S")
+      set -e
+
+      BASE_DIR="$(Build.SourcesDirectory)/$(folder)"
+      REPORT_FILE="$BASE_DIR/delta-report.html"
+
+      mkdir -p "$BASE_DIR"
+
+      # Start HTML
+      cat <<EOF > "$REPORT_FILE"
+      <html>
+      <body style="font-family: Calibri, sans-serif;">
+      <h2> Function App Configuration Changes - $CURRENT_TIME</h2>
+      EOF
+
+      cd "$(Build.SourcesDirectory)"
+
+      git config user.email "peddi.bellamkonda@sonesta.com"
+      git config user.name "Azure Pipeline"
+
+      git fetch origin
+      git checkout -B $(Build.SourceBranchName) origin/$(Build.SourceBranchName)
+
+      HAS_CHANGES=false
+
+      while IFS=":" read -r app rg
+      do
+        [ -z "$app" ] && continue
+
+        echo "Processing $app"
+
+        FILE="$BASE_DIR/${app}.json"
+        TMP="$BASE_DIR/${app}-tmp.json"
+
+        az functionapp config appsettings list \
+          --name $app \
+          --resource-group $rg \
+          --output json | jq -S . > "$TMP"
+
+        if [ ! -f "$FILE" ]; then
+          echo "Initial backup for $app"
+          mv "$TMP" "$FILE"
+          continue
+        fi
+
+        OLD_KEYS=$(jq -r '.[].name' "$FILE" | sort)
+        NEW_KEYS=$(jq -r '.[].name' "$TMP" | sort)
+
+        ADDED=$(comm -13 <(echo "$OLD_KEYS") <(echo "$NEW_KEYS"))
+        REMOVED=$(comm -23 <(echo "$OLD_KEYS") <(echo "$NEW_KEYS"))
+
+        MODIFIED=""
+
+        COMMON_KEYS=$(comm -12 <(echo "$OLD_KEYS") <(echo "$NEW_KEYS"))
+
+        for key in $COMMON_KEYS; do
+          OLD_VAL=$(jq -r ".[] | select(.name==\"$key\") | .value" "$FILE" | sed 's/^ *//;s/ *$//')
+          NEW_VAL=$(jq -r ".[] | select(.name==\"$key\") | .value" "$TMP" | sed 's/^ *//;s/ *$//')
+
+          if [ "$OLD_VAL" != "$NEW_VAL" ]; then
+            MODIFIED="$MODIFIED $key"
+          fi
+        done
+
+        echo "DEBUG -> $app"
+        echo "ADDED: $ADDED"
+        echo "REMOVED: $REMOVED"
+        echo "MODIFIED: $MODIFIED"
+
+        if [ -n "$ADDED$REMOVED$MODIFIED" ]; then
+          HAS_CHANGES=true
+
+          echo "<h3><b>$app</b></h3>" >> "$REPORT_FILE"
+          echo "<pre>" >> "$REPORT_FILE"
+
+          echo "<b>$(printf "%-5s %-12s %-30s %-s\n" "S.No" "Change Type" "Key" "Value")</b>" >> "$REPORT_FILE"
+          printf "%-5s %-12s %-30s %-s\n" "====" "=========" "==============================" "=========================" >> "$REPORT_FILE"
+
+          SNO=1
+
+          for k in $ADDED; do
+            VAL=$(jq -r ".[] | select(.name==\"$k\") | .value" "$TMP")
+            printf "%-5s %-12s %-30s %-s\n" "$SNO" "Added" "$k" "$VAL" >> "$REPORT_FILE"
+            SNO=$((SNO+1))
+          done
+
+          for k in $REMOVED; do
+            VAL=$(jq -r ".[] | select(.name==\"$k\") | .value" "$FILE")
+            printf "%-5s %-12s %-30s %-s\n" "$SNO" "Removed" "$k" "$VAL" >> "$REPORT_FILE"
+            SNO=$((SNO+1))
+          done
+
+          for k in $MODIFIED; do
+            OLD_VAL=$(jq -r ".[] | select(.name==\"$k\") | .value" "$FILE")
+            NEW_VAL=$(jq -r ".[] | select(.name==\"$k\") | .value" "$TMP")
+            printf "%-5s %-12s %-30s %-s\n" "$SNO" "Modified" "$k" "$OLD_VAL -> $NEW_VAL" >> "$REPORT_FILE"
+            SNO=$((SNO+1))
+          done
+
+          echo "</pre><br/>" >> "$REPORT_FILE"
+
+          mv "$TMP" "$FILE"
+        else
+          rm "$TMP"
+        fi
+
+      done <<< "$(functionApps)"
+
+      if [ "$HAS_CHANGES" = false ]; then
+        echo "<h3 style='color:green;'> No configuration differences detected.</h3>" >> "$REPORT_FILE"
+        echo "<p>All Function App configurations are aligned. Safe to proceed with production deployment.</p>" >> "$REPORT_FILE"
+      fi
+
+      echo "</body></html>" >> "$REPORT_FILE"
+
+      # Commit changes
+      git add $(folder)
+
+      if git diff --cached --quiet; then
+        echo "No changes to commit"
+      else
+        git commit -m "Updated Function App settings backup"
+        git push origin $(Build.SourceBranchName)
+      fi
+
+      # Set pipeline variable
+      if [ "$HAS_CHANGES" = true ]; then
+        echo "##vso[task.setvariable variable=HAS_CHANGES]true"
+      else
+        echo "##vso[task.setvariable variable=HAS_CHANGES]false"
+      fi
+
+      echo "HAS_CHANGES=$HAS_CHANGES"
+
+# Send Email
+- script: |
+    - script: |
+    CURRENT_TIME=$(TZ="America/New_York" date "+%Y-%m-%d && %H:%M:%S")
+
+    REPORT_FILE="$(Build.SourcesDirectory)/$(folder)/delta-report.html"
+
+    if [ "$HAS_CHANGES" = "true" ]; then
+      SUBJECT=" Function App Configuration Changes Detected - $CURRENT_TIME"
+    else
+      SUBJECT=" No Configuration Changes - Safe for Deployment - $CURRENT_TIME"
+    fi
+
+    echo "Preparing email..."
+
+    CONTENT=$(jq -Rs . < "$REPORT_FILE")
+
+    #  Convert comma-separated emails to JSON array
+    IFS=',' read -ra EMAILS <<< "$(emailTo)"
+
+    TO_JSON=""
+    for email in "${EMAILS[@]}"; do
+      TO_JSON="$TO_JSON {\"email\": \"$email\"},"
+    done
+
+    TO_JSON="[${TO_JSON%,}]"
+
+    cat <<EOF > email.json
+    {
+      "personalizations": [{
+        "to": $TO_JSON
+      }],
+      "from": {"email": "$(emailFrom)"},
+      "subject": "$SUBJECT",
+      "content": [{
+        "type": "text/html",
+        "value": $CONTENT
+      }]
+    }
+    EOF
+
+    echo "===== EMAIL JSON ====="
+    cat email.json
+
+    echo "Sending email..."
+
+    curl --request POST https://api.sendgrid.com/v3/mail/send \
+      --header "Authorization: Bearer $(SENDGRID_API_KEY)" \
+      --header "Content-Type: application/json" \
+      --data @email.json
+
+  displayName: Send Email via SendGrid
+  condition: always()
